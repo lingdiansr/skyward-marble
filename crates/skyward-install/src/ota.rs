@@ -60,12 +60,11 @@ pub fn log(line: &str) -> Option<Log> {
     if line.contains("Will overwrite existing partitions.") {
         return Some(Log::Overwriting);
     }
-    if let Some(rest) = after(line, "Applying ") {
-        if let Some((_, rest)) = rest.split_once(" operations to partition \"") {
-            if let Some((name, _)) = rest.split_once('"') {
-                return Some(Log::Writing(name.to_string()));
-            }
-        }
+    if let Some(rest) = after(line, "Applying ")
+        && let Some((_, rest)) = rest.split_once(" operations to partition \"")
+        && let Some((name, _)) = rest.split_once('"')
+    {
+        return Some(Log::Writing(name.to_string()));
     }
     if let Some(rest) = after(line, "Completed ") {
         let (operations, _) = rest.split_once(" operations")?;

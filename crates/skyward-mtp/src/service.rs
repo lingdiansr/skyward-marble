@@ -4,19 +4,17 @@
 
 use crate::codes::{op, response};
 use crate::dataset::Command;
-use crate::responder::{
-    Device, Incoming, Outgoing, Received, Reply, Responder, Storage, DATASET_MAX,
-};
+use crate::responder::{Device, Incoming, Outgoing, Received, Reply, Responder, Storage, DATASET_MAX};
 use crate::usb::{Halt, Next, Port};
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use jiff::tz::TimeZone;
 use skyward_sys::kmsg;
+use skyward_sys::worker::{self, Teller, Told};
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -41,9 +39,8 @@ enum Message {
 
 /// What the phone has asked of the thread, kept until it can be done.
 struct Mailbox {
-    rx: Receiver<Message>,
     /// Readable while messages wait.
-    wake: OwnedFd,
+    asked: Told<Message>,
     pending: VecDeque<Message>,
     /// Set while the storage is wanted back, which ends long work on files.
     stop: Arc<AtomicBool>,
@@ -52,32 +49,20 @@ struct Mailbox {
 impl Mailbox {
     /// Take in what came.
     fn collect(&mut self) {
-        let mut drain = [0u8; 64];
-        while unsafe {
-            libc::read(
-                self.wake.as_raw_fd(),
-                drain.as_mut_ptr().cast(),
-                drain.len(),
-            )
-        } > 0
-        {}
-        self.pending.extend(self.rx.try_iter());
+        self.pending.extend(self.asked.take());
     }
 
     /// Whether what came ends a transfer under way: the storage changes, or
     /// the service stops.
     fn urgent(&self) -> bool {
-        self.pending
-            .iter()
-            .any(|m| matches!(m, Message::Offer(..) | Message::Stop))
+        self.pending.iter().any(|m| matches!(m, Message::Offer(..) | Message::Stop))
     }
 }
 
 /// MTP served on a thread of its own.
 pub struct Service {
-    messages: Sender<Message>,
-    /// The write end of the thread's wake pipe.
-    wake: OwnedFd,
+    /// What the phone asks of the thread, each of which wakes it.
+    messages: Teller<Message>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<()>>>,
 }
@@ -86,22 +71,11 @@ impl Service {
     /// Set the MTP function up and serve it: init can bind it from now on,
     /// and the computer finds no storage until one is offered.
     pub fn start(device: Device, zone: TimeZone) -> Result<Service> {
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-            return Err(io::Error::last_os_error()).context("make the MTP thread's wake pipe");
-        }
-        let (wake_read, wake) =
-            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let port = Port::open(wake_read.as_raw_fd())?;
+        let (messages, asked) = worker::telling().context("make the MTP thread's wake pipe")?;
+        let port = Port::open(asked.fd())?;
         let stop = Arc::new(AtomicBool::new(false));
         let responder = Responder::new(device, zone, stop.clone());
-        let (messages, rx) = mpsc::channel();
-        let mail = Mailbox {
-            rx,
-            wake: wake_read,
-            pending: VecDeque::new(),
-            stop: stop.clone(),
-        };
+        let mail = Mailbox { asked, pending: VecDeque::new(), stop: stop.clone() };
         skyward_sys::set_prop(READY, "1")?;
         let thread = thread::Builder::new()
             .name("mtp".into())
@@ -113,22 +87,17 @@ impl Service {
                     // The port loses the function with its descriptors, and
                     // with it adb, unless it offers adb alone first.
                     skyward_sys::usb::set_mtp(false);
-                    if skyward_sys::prop("sys.usb.state").as_deref() == Some("mtp,adb") {
-                        if let Err(e) = skyward_sys::usb::switch("adb", PORT_SWITCH) {
-                            let _ = kmsg(&format!("mtp: the port kept file transfer: {e:#}"));
-                        }
+                    if skyward_sys::prop("sys.usb.state").as_deref() == Some("mtp,adb")
+                        && let Err(e) = skyward_sys::usb::switch("adb", PORT_SWITCH)
+                    {
+                        let _ = kmsg(&format!("mtp: the port kept file transfer: {e:#}"));
                     }
                 }
                 drop(port);
                 served
             })
             .context("start the MTP thread")?;
-        Ok(Service {
-            messages,
-            wake,
-            stop,
-            thread: Some(thread),
-        })
+        Ok(Service { messages, stop, thread: Some(thread) })
     }
 
     /// Whether the thread still serves; one that failed says why once
@@ -138,11 +107,7 @@ impl Service {
     }
 
     fn send(&self, message: Message) -> Result<()> {
-        self.messages
-            .send(message)
-            .map_err(|_| anyhow!("the MTP thread has ended"))?;
-        // A full pipe wakes the thread already.
-        unsafe { libc::write(self.wake.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        ensure!(self.messages.tell(message), "the MTP thread has ended");
         Ok(())
     }
 
@@ -153,9 +118,7 @@ impl Service {
         let (done, given) = mpsc::channel();
         self.stop.store(true, Ordering::Relaxed);
         self.send(Message::Offer(storage, done))?;
-        given
-            .recv_timeout(GIVE_BACK)
-            .map_err(|_| anyhow!("the MTP thread has not let go of the storage"))
+        given.recv_timeout(GIVE_BACK).map_err(|_| anyhow!("the MTP thread has not let go of the storage"))
     }
 
     /// The zone the times of files are told in.
@@ -170,9 +133,7 @@ impl Service {
     }
 
     fn end(&mut self) -> Result<()> {
-        let Some(thread) = self.thread.take() else {
-            return Ok(());
-        };
+        let Some(thread) = self.thread.take() else { return Ok(()) };
         self.stop.store(true, Ordering::Relaxed);
         // A thread that has ended already says why when joined.
         let _ = self.send(Message::Stop);
@@ -203,7 +164,7 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
     loop {
         if !port.enabled() && !port.wait_enabled()? {
             mail.collect();
-            if attend(port, &mut r, &mut mail)? {
+            if attend(port, &mut r, &mut mail, 0)? {
                 return Ok(());
             }
             continue;
@@ -219,17 +180,15 @@ fn serve(port: &mut Port, mut r: Responder, mut mail: Mailbox) -> Result<()> {
     }
 }
 
-/// Do what the phone asked; whether it asked the thread to stop. Events it
-/// sends carry transaction 0: an event answers no command, and a host may
-/// ignore one that names the last command's.
-fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<bool> {
+/// Do what the phone asked; whether it asked the thread to stop.
+fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, transaction: u32) -> Result<bool> {
     while let Some(message) = mail.pending.pop_front() {
         match message {
             Message::Offer(storage, done) => {
                 let told = r.offer(storage).context("offer the storage")?;
                 mail.stop.store(false, Ordering::Relaxed);
                 for e in told {
-                    port.event(e.code, 0, e.param)?;
+                    port.event(e.code, transaction, e.param)?;
                 }
                 // The phone may have given up waiting.
                 let _ = done.send(());
@@ -245,18 +204,19 @@ fn attend(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<bool
 /// phone stops the thread. Changes other programs make to the folders the
 /// computer has read are told as they come.
 fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<Ended> {
+    let mut transaction = 0;
     loop {
         let bytes = match port.command(r.fd()) {
             Ok(Next::Command(bytes)) => bytes,
             Ok(Next::Changed) => {
                 for e in r.changes() {
-                    port.event(e.code, 0, e.param)?;
+                    port.event(e.code, transaction, e.param)?;
                 }
                 continue;
             }
             Ok(Next::Woken) => {
                 mail.collect();
-                if attend(port, r, mail)? {
+                if attend(port, r, mail, transaction)? {
                     return Ok(Ended::Stop);
                 }
                 continue;
@@ -268,31 +228,23 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
                 continue;
             }
             Err(Halt::Failed(e)) => return Err(e).context("read a command"),
-            Err(halt @ (Halt::Cancelled | Halt::Stopped)) => {
-                unreachable!("waiting for a command is no transaction to end: {halt:?}")
-            }
+            Err(halt @ (Halt::Cancelled | Halt::Stopped)) => unreachable!("waiting for a command is no transaction to end: {halt:?}"),
         };
         let Some(cmd) = Command::read(&bytes) else {
-            kmsg(&format!(
-                "mtp: {} bytes came that are no command",
-                bytes.len()
-            ))?;
+            kmsg(&format!("mtp: {} bytes came that are no command", bytes.len()))?;
             continue;
         };
+        transaction = cmd.transaction;
         match answer(port, r, mail, &cmd) {
             Ok(()) => {}
-            Err(Halt::Cancelled) => {
-                kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code))?
-            }
+            Err(Halt::Cancelled) => kmsg(&format!("mtp: the computer cancelled {:#06x}", cmd.code))?,
             Err(Halt::Stopped) => kmsg(&format!("mtp: {:#06x} stopped for the storage", cmd.code))?,
             Err(Halt::Aborted(e)) => kmsg(&format!("mtp: {:#06x} given up: {e}", cmd.code))?,
             Err(Halt::Disconnected) => return Ok(Ended::Disconnected),
-            Err(Halt::Failed(e)) => {
-                return Err(e).with_context(|| format!("answer {:#06x}", cmd.code))
-            }
+            Err(Halt::Failed(e)) => return Err(e).with_context(|| format!("answer {:#06x}", cmd.code)),
         }
         mail.collect();
-        if attend(port, r, mail)? {
+        if attend(port, r, mail, transaction)? {
             return Ok(Ended::Stop);
         }
     }
@@ -300,12 +252,7 @@ fn session(port: &mut Port, r: &mut Responder, mail: &mut Mailbox) -> Result<End
 
 /// One transaction: the data that comes with the command, the answer and
 /// its data, and the response.
-fn answer(
-    port: &mut Port,
-    r: &mut Responder,
-    mail: &mut Mailbox,
-    cmd: &Command,
-) -> Result<(), Halt> {
+fn answer(port: &mut Port, r: &mut Responder, mail: &mut Mailbox, cmd: &Command) -> Result<(), Halt> {
     let mut stop = || {
         mail.collect();
         mail.urgent()
@@ -316,10 +263,7 @@ fn answer(
             let mut data = Vec::new();
             let (_, _, failed) = port.receive(&mut stop, false, &mut |piece| {
                 if data.len() + piece.len() > DATASET_MAX {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "the dataset is longer than any the phone takes",
-                    ));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the dataset is longer than any the phone takes"));
                 }
                 data.extend_from_slice(piece);
                 Ok(())
@@ -329,11 +273,7 @@ fn answer(
                 None => r.answer(cmd, Some(&data)),
             }
         }
-        Incoming::File {
-            file,
-            offset,
-            unbounded,
-        } => {
+        Incoming::File { file, offset, unbounded } => {
             let mut at = offset;
             let came = port.receive(&mut stop, unbounded, &mut |piece| {
                 file.write_all_at(piece, at)?;
@@ -360,25 +300,14 @@ fn answer(
         }
     };
     if let Some(why) = &reply.why {
-        kmsg(&format!(
-            "mtp: {:#06x} answered {:#06x}: {why}",
-            cmd.code, reply.code
-        ))
-        .map_err(|e| Halt::Failed(io::Error::other(e)))?;
+        kmsg(&format!("mtp: {:#06x} answered {:#06x}: {why}", cmd.code, reply.code)).map_err(|e| Halt::Failed(io::Error::other(e)))?;
     }
     if cmd.code == op::OPEN_SESSION && reply.code == response::OK {
-        kmsg("mtp: the computer opened a session")
-            .map_err(|e| Halt::Failed(io::Error::other(e)))?;
+        kmsg("mtp: the computer opened a session").map_err(|e| Halt::Failed(io::Error::other(e)))?;
     }
     match reply.data {
-        Some(Outgoing::Dataset(bytes)) => {
-            port.send_data(cmd.code, cmd.transaction, &bytes, &mut stop)?
-        }
-        Some(Outgoing::File {
-            file,
-            offset,
-            length,
-        }) => port.send_file(cmd.code, cmd.transaction, &file, offset, length, &mut stop)?,
+        Some(Outgoing::Dataset(bytes)) => port.send_data(cmd.code, cmd.transaction, &bytes, &mut stop)?,
+        Some(Outgoing::File { file, offset, length }) => port.send_file(cmd.code, cmd.transaction, &file, offset, length, &mut stop)?,
         None => {}
     }
     port.send_response(reply.code, cmd.transaction, &reply.params, &mut stop)

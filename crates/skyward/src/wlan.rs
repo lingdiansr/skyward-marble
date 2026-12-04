@@ -11,25 +11,17 @@ use skyward_net::iface;
 use skyward_net::reach::{self, Reach};
 use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
+use skyward_sys::worker::{self, Teller};
 use std::fs;
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
-
-/// One bring-up at a time: the early one the preheat makes and the one the
-/// pages ask for can both find the interface missing, and each would load
-/// the driver and start a calibration of its own.
-static BRING_UP: Mutex<()> = Mutex::new(());
-
-/// Whether the WLAN is being brought up before the pages ask for it.
-static PREHEATING: AtomicBool = AtomicBool::new(false);
 
 /// The first folder the firmware loader looks in that a recovery can
 /// write.
@@ -71,12 +63,7 @@ pub enum Command {
     On,
     Off,
     Scan,
-    Join {
-        ssid: Vec<u8>,
-        name: String,
-        security: Security,
-        password: String,
-    },
+    Join { ssid: Vec<u8>, name: String, security: Security, password: String },
     Leave,
 }
 
@@ -103,30 +90,11 @@ enum Report {
 }
 
 pub struct Worker {
-    inbox: Sender<Inbox>,
-    /// Written to wake the thread when something is in its inbox.
-    poke: Arc<OwnedFd>,
-    told: Receiver<Report>,
-    /// Readable while the screen has something to be told.
-    wake: OwnedFd,
-    thread: Option<JoinHandle<()>>,
-}
-
-fn pipe() -> Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("make a pipe for the WLAN thread");
-    }
-    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-}
-
-fn signal(fd: &OwnedFd) {
-    unsafe { libc::write(fd.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
-}
-
-fn drain(fd: &OwnedFd) {
-    let mut buf = [0u8; 64];
-    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    /// What the thread is asked, each of which wakes it.
+    inbox: Teller<Inbox>,
+    /// What the screen is told. The thread is waited for once it has been
+    /// asked to end.
+    worker: worker::Worker<Report>,
 }
 
 impl Worker {
@@ -134,67 +102,30 @@ impl Worker {
     /// driver's modules are found in, `libraries` the bundle of the vendor
     /// interface's libraries, and `servers` where the DNS servers the
     /// network gives are kept for whoever looks names up.
-    pub fn start(
-        cfg: Config,
-        modules: Vec<PathBuf>,
-        libraries: Option<PathBuf>,
-        servers: Servers,
-    ) -> Result<Worker> {
-        let (inbox_tx, inbox) = mpsc::channel();
-        let (poked, poke) = pipe()?;
-        let (told_tx, told) = mpsc::channel();
-        let (wake, rung) = pipe()?;
-        let poke = Arc::new(poke);
-        let back = Back {
-            inbox: inbox_tx.clone(),
-            poke: poke.clone(),
-        };
-        let thread = thread::Builder::new()
-            .name("wlan".into())
-            .spawn(move || {
-                let tell = move |r: Report| {
-                    // The screen only stops listening once it has let the
-                    // worker go.
-                    let _ = told_tx.send(r);
-                    signal(&rung);
-                };
-                let mut s = Station {
-                    cfg,
-                    modules,
-                    libraries,
-                    servers,
-                    state: Wlan::default(),
-                    running: None,
-                    back,
-                    tell: Box::new(tell),
-                };
-                s.run(&inbox, &poked);
-            })
-            .context("start the WLAN thread")?;
-        Ok(Worker {
-            inbox: inbox_tx,
-            poke,
-            told,
-            wake,
-            thread: Some(thread),
-        })
+    pub fn start(cfg: Config, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
+        let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
+        let back = inbox.clone();
+        let worker = worker::Worker::start("wlan", move |tell| {
+            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            s.run(&asked);
+        })?;
+        Ok(Worker { inbox, worker })
     }
 
     pub fn send(&self, c: Command) {
-        let _ = self.inbox.send(Inbox::Command(c));
-        signal(&self.poke);
+        self.inbox.tell(Inbox::Command(c));
     }
 
+    /// Readable while the screen has something to be told.
     pub fn fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+        self.worker.fd()
     }
 
     /// How the WLAN stands now, and how fast data went over it in the last
     /// second, each if told since the last call.
     pub fn told(&self) -> (Option<Wlan>, Option<Traffic>) {
-        drain(&self.wake);
         let (mut wlan, mut traffic) = (None, None);
-        for report in self.told.try_iter() {
+        for report in self.worker.events() {
             match report {
                 Report::Wlan(w) => wlan = Some(w),
                 Report::Traffic(t) => traffic = Some(t),
@@ -207,19 +138,8 @@ impl Worker {
 impl Drop for Worker {
     /// The WLAN goes off with the thread.
     fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = self.inbox.send(Inbox::End);
-            signal(&self.poke);
-            thread.join().expect("the WLAN thread does not panic");
-        }
+        self.inbox.tell(Inbox::End);
     }
-}
-
-/// What a thread asking for an address answers to.
-#[derive(Clone)]
-struct Back {
-    inbox: Sender<Inbox>,
-    poke: Arc<OwnedFd>,
 }
 
 /// The supplicant running, and the address the network gave.
@@ -280,41 +200,26 @@ struct Station {
     servers: Servers,
     state: Wlan,
     running: Option<Running>,
-    back: Back,
-    tell: Box<dyn Fn(Report) + Send>,
+    /// What a thread asking for an address, or looking how far the
+    /// network reaches, answers to: the thread's own inbox.
+    back: Teller<Inbox>,
+    tell: Teller<Report>,
 }
 
 impl Station {
-    fn run(&mut self, inbox: &Receiver<Inbox>, poked: &OwnedFd) {
+    fn run(&mut self, asked: &worker::Told<Inbox>) {
         let mut told = self.state.clone();
         loop {
-            let mut fds = vec![libc::pollfd {
-                fd: poked.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
+            let mut fds = vec![libc::pollfd { fd: asked.fd(), events: libc::POLLIN, revents: 0 }];
             if let Some(r) = &self.running {
-                fds.push(libc::pollfd {
-                    fd: r.monitor.fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                });
+                fds.push(libc::pollfd { fd: r.monitor.fd(), events: libc::POLLIN, revents: 0 });
             }
-            let timeout = self.next().map_or(-1, |at| {
-                at.saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .min(60_000) as i32
-            });
+            let timeout = self.next().map_or(-1, |at| at.saturating_duration_since(Instant::now()).as_millis().min(60_000) as i32);
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) } < 0 {
                 let e = std::io::Error::last_os_error();
-                assert_eq!(
-                    e.kind(),
-                    std::io::ErrorKind::Interrupted,
-                    "poll the WLAN thread's inputs: {e}"
-                );
+                assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "poll the WLAN thread's inputs: {e}");
             }
-            drain(poked);
-            for message in inbox.try_iter() {
+            for message in asked.take() {
                 match message {
                     Inbox::Command(c) => self.command(c),
                     Inbox::Address(n, answer) => self.addressed(n, answer),
@@ -326,7 +231,7 @@ impl Station {
             self.timers();
             if self.state != told {
                 told = self.state.clone();
-                (self.tell)(Report::Wlan(told.clone()));
+                self.tell.tell(Report::Wlan(told.clone()));
             }
         }
     }
@@ -334,30 +239,9 @@ impl Station {
     /// The soonest a timer is due.
     fn next(&self) -> Option<Instant> {
         let r = self.running.as_ref()?;
-        let poll = matches!(
-            self.state.joined,
-            Some(Joined {
-                stage: Stage::Connected(_),
-                ..
-            })
-        )
-        .then(|| r.polled_at + POLL);
-        let count = r
-            .lease
-            .as_ref()
-            .map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        [
-            r.lease
-                .as_ref()
-                .filter(|_| r.asking.is_none())
-                .map(Held::due),
-            r.retry_at,
-            poll,
-            count,
-        ]
-        .into_iter()
-        .flatten()
-        .min()
+        let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
+        let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
+        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
@@ -373,19 +257,9 @@ impl Station {
                     }
                 }
             }
-            Command::Join {
-                ssid,
-                name,
-                security,
-                password,
-            } => {
+            Command::Join { ssid, name, security, password } => {
                 self.unaddress();
-                let mut joined = Joined {
-                    ssid,
-                    name,
-                    security,
-                    stage: Stage::Joining,
-                };
+                let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
                 if let Err(e) = self.join(&joined, &password) {
                     let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
                     joined.stage = Stage::Failed;
@@ -394,10 +268,10 @@ impl Station {
             }
             Command::Leave => {
                 self.unaddress();
-                if let Some(r) = &self.running {
-                    if let Err(e) = r.control.order("REMOVE_NETWORK all") {
-                        self.lost(e);
-                    }
+                if let Some(r) = &self.running
+                    && let Err(e) = r.control.order("REMOVE_NETWORK all")
+                {
+                    self.lost(e);
                 }
                 self.state.joined = None;
             }
@@ -409,7 +283,7 @@ impl Station {
             return;
         }
         self.state.power = Power::Starting;
-        (self.tell)(Report::Wlan(self.state.clone()));
+        self.tell.tell(Report::Wlan(self.state.clone()));
         match self.start() {
             Ok(r) => {
                 self.running = Some(r);
@@ -429,10 +303,7 @@ impl Station {
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
             let control = Control::open(&socket)?;
-            ensure!(
-                control.ask("PING")?.trim_end() == "PONG",
-                "wpa_supplicant does not answer PING"
-            );
+            ensure!(control.ask("PING")?.trim_end() == "PONG", "wpa_supplicant does not answer PING");
             let monitor = Control::open(&socket)?;
             monitor.attach()?;
             Ok((control, monitor))
@@ -482,17 +353,11 @@ impl Station {
     fn join(&self, joined: &Joined, password: &str) -> Result<()> {
         let r = self.running.as_ref().context("the WLAN is off")?;
         r.control.order("REMOVE_NETWORK all")?;
-        let id: u32 = r
-            .control
-            .ask("ADD_NETWORK")?
-            .trim()
-            .parse()
-            .context("wpa_supplicant numbered the network with no number")?;
+        let id: u32 = r.control.ask("ADD_NETWORK")?.trim().parse().context("wpa_supplicant numbered the network with no number")?;
         // One the last scan did not see may hide its name, as one added by
         // hand may.
         let hidden = !r.found.iter().any(|b| b.ssid == joined.ssid);
-        for c in supplicant::network_commands(id, &joined.ssid, joined.security, password, hidden)?
-        {
+        for c in supplicant::network_commands(id, &joined.ssid, joined.security, password, hidden)? {
             r.control.order(&c)?;
         }
         r.control.order(&format!("SELECT_NETWORK {id}"))
@@ -506,9 +371,7 @@ impl Station {
             Err(e) => return self.lost(e),
         };
         for m in messages {
-            let Some(told) = supplicant::event(&m) else {
-                continue;
-            };
+            let Some(told) = supplicant::event(&m) else { continue };
             match told {
                 Told::ScanResults => {
                     if let Err(e) = self.read_scan() {
@@ -523,10 +386,7 @@ impl Station {
     }
 
     fn read_scan(&mut self) -> Result<()> {
-        let r = self
-            .running
-            .as_mut()
-            .expect("scan results come from a supplicant running");
+        let r = self.running.as_mut().expect("scan results come from a supplicant running");
         let mut found = Vec::new();
         let mut first = 0;
         loop {
@@ -541,18 +401,16 @@ impl Station {
     }
 
     fn joining(&mut self, told: &Told) {
-        let Some(j) = &mut self.state.joined else {
-            return;
-        };
+        let Some(j) = &mut self.state.joined else { return };
         match j.on(told) {
             Next::Show => {}
             Next::Address => self.ask_address(),
             Next::Unaddress => self.unaddress(),
             Next::Forget => {
-                if let Some(r) = &self.running {
-                    if let Err(e) = r.control.order("REMOVE_NETWORK all") {
-                        self.lost(e);
-                    }
+                if let Some(r) = &self.running
+                    && let Err(e) = r.control.order("REMOVE_NETWORK all")
+                {
+                    self.lost(e);
                 }
             }
         }
@@ -576,12 +434,9 @@ impl Station {
         thread::spawn(move || {
             let answer = match keeping {
                 None => dhcp::obtain(&interface, mac, &stop).map(Asked::Got),
-                Some((lease, phase)) => {
-                    dhcp::keep(&interface, mac, &lease, phase > 0, &stop).map(Asked::Kept)
-                }
+                Some((lease, phase)) => dhcp::keep(&interface, mac, &lease, phase > 0, &stop).map(Asked::Kept),
             };
-            let _ = back.inbox.send(Inbox::Address(n, answer));
-            signal(&back.poke);
+            back.tell(Inbox::Address(n, answer));
         });
     }
 
@@ -613,46 +468,31 @@ impl Station {
                 return;
             }
         };
-        let same = r.lease.as_ref().is_some_and(|h| {
-            (h.lease.address, h.lease.mask, h.lease.router)
-                == (lease.address, lease.mask, lease.router)
-        });
-        if !same {
-            if let Err(e) =
-                iface::configure(&self.cfg.interface, lease.address, lease.mask, lease.router)
-            {
-                let _ = skyward_sys::kmsg(&format!("{e:#}"));
-                r.retry_at = Some(Instant::now() + RETRY);
-                if let Some(j) = &mut self.state.joined {
-                    j.stage = Stage::NoAddress(format!("{e:#}"));
-                }
-                return;
+        let same = r.lease.as_ref().is_some_and(|h| (h.lease.address, h.lease.mask, h.lease.router) == (lease.address, lease.mask, lease.router));
+        if !same
+            && let Err(e) = iface::configure(&self.cfg.interface, lease.address, lease.mask, lease.router)
+        {
+            let _ = skyward_sys::kmsg(&format!("{e:#}"));
+            r.retry_at = Some(Instant::now() + RETRY);
+            if let Some(j) = &mut self.state.joined {
+                j.stage = Stage::NoAddress(format!("{e:#}"));
             }
+            return;
         }
         let _ = skyward_sys::kmsg(&format!(
             "{} has {} ({}) through {:?} for {} s, kept again after {} s",
             self.cfg.interface, lease.address, lease.mask, lease.router, lease.seconds, lease.renew
         ));
-        *self
-            .servers
-            .lock()
-            .expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
+        *self.servers.lock().expect("the DNS servers are not held by a thread that panicked") = lease.dns.clone();
         let mut link = Link::new(&lease, r.mac);
         // An address kept keeps how far its network was found to reach; a
         // new one has it looked at.
         link.reach = match &self.state.joined {
-            Some(Joined {
-                stage: Stage::Connected(had),
-                ..
-            }) if same => had.reach.clone(),
+            Some(Joined { stage: Stage::Connected(had), .. }) if same => had.reach.clone(),
             _ => None,
         };
         let look = link.reach.is_none().then(|| lease.dns.clone());
-        r.lease = Some(Held {
-            lease,
-            at: Instant::now(),
-            phase: 0,
-        });
+        r.lease = Some(Held { lease, at: Instant::now(), phase: 0 });
         if let Some(j) = &mut self.state.joined {
             j.stage = Stage::Connected(link);
         }
@@ -671,8 +511,7 @@ impl Station {
         let n = r.probed;
         thread::spawn(move || {
             let reach = reach::probe(&page, &dns);
-            let _ = back.inbox.send(Inbox::Reach(n, reach));
-            signal(&back.poke);
+            back.tell(Inbox::Reach(n, reach));
         });
     }
 
@@ -680,13 +519,7 @@ impl Station {
         if self.running.as_ref().is_none_or(|r| r.probed != n) {
             return;
         }
-        let Some(Joined {
-            stage: Stage::Connected(link),
-            ..
-        }) = &mut self.state.joined
-        else {
-            return;
-        };
+        let Some(Joined { stage: Stage::Connected(link), .. }) = &mut self.state.joined else { return };
         let _ = skyward_sys::kmsg(&format!("the network on {} {reach}", self.cfg.interface));
         link.reach = Some(reach);
     }
@@ -698,20 +531,17 @@ impl Station {
         if let Some((_, stop)) = r.asking.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        if r.lease.take().is_some() {
-            if let Err(e) = iface::unconfigure(&self.cfg.interface) {
-                let _ = skyward_sys::kmsg(&format!("{e:#}"));
-            }
+        if r.lease.take().is_some()
+            && let Err(e) = iface::unconfigure(&self.cfg.interface)
+        {
+            let _ = skyward_sys::kmsg(&format!("{e:#}"));
         }
         // Nothing goes over a network left, and counting starts afresh on
         // the next one.
         if r.counted.take().is_some() {
-            (self.tell)(Report::Traffic(Traffic::default()));
+            self.tell.tell(Report::Traffic(Traffic::default()));
         }
-        self.servers
-            .lock()
-            .expect("the DNS servers are not held by a thread that panicked")
-            .clear();
+        self.servers.lock().expect("the DNS servers are not held by a thread that panicked").clear();
     }
 
     fn timers(&mut self) {
@@ -721,43 +551,38 @@ impl Station {
             r.retry_at = None;
             return self.ask_address();
         }
-        if r.asking.is_none() {
-            if let Some(h) = &r.lease {
-                if now >= h.due() {
-                    if h.phase >= 2 {
-                        // The lease ran out with no server to keep it.
-                        self.unaddress();
-                        if let Some(j) = &mut self.state.joined {
-                            j.stage = Stage::Addressing;
-                        }
-                    }
-                    return self.ask_address();
+        if r.asking.is_none()
+            && let Some(h) = &r.lease
+            && now >= h.due()
+        {
+            if h.phase >= 2 {
+                // The lease ran out with no server to keep it.
+                self.unaddress();
+                if let Some(j) = &mut self.state.joined {
+                    j.stage = Stage::Addressing;
                 }
             }
+            return self.ask_address();
         }
         if now >= r.polled_at + POLL {
             self.poll_link();
         }
-        if let Some(r) = &self.running {
-            if r.lease.is_some() && r.counted.is_none_or(|c| now >= c.at + TRAFFIC) {
-                self.count(now);
-            }
+        if let Some(r) = &self.running
+            && r.lease.is_some()
+            && r.counted.is_none_or(|c| now >= c.at + TRAFFIC)
+        {
+            self.count(now);
         }
     }
 
     /// Read what has gone over the interface, and tell how fast it went
     /// since the last reading.
     fn count(&mut self, now: Instant) {
-        let stats = Path::new("/sys/class/net")
-            .join(&self.cfg.interface)
-            .join("statistics");
+        let stats = Path::new("/sys/class/net").join(&self.cfg.interface).join("statistics");
         let read = |name: &str| -> Result<u64> {
             let path = stats.join(name);
-            let text =
-                fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-            text.trim()
-                .parse()
-                .with_context(|| format!("{} holds no count", path.display()))
+            let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+            text.trim().parse().with_context(|| format!("{} holds no count", path.display()))
         };
         let (rx, tx) = match (read("rx_bytes"), read("tx_bytes")) {
             (Ok(rx), Ok(tx)) => (rx, tx),
@@ -766,13 +591,8 @@ impl Station {
         let Some(r) = &mut self.running else { return };
         if let Some(c) = r.counted {
             let secs = now.duration_since(c.at).as_secs_f64();
-            let rate = |total: u64, before: u64| {
-                (total.saturating_sub(before) as f64 / secs).round() as u64
-            };
-            (self.tell)(Report::Traffic(Traffic {
-                rx: rate(rx, c.rx),
-                tx: rate(tx, c.tx),
-            }));
+            let rate = |total: u64, before: u64| (total.saturating_sub(before) as f64 / secs).round() as u64;
+            self.tell.tell(Report::Traffic(Traffic { rx: rate(rx, c.rx), tx: rate(tx, c.tx) }));
         }
         r.counted = Some(Counted { at: now, rx, tx });
     }
@@ -781,19 +601,10 @@ impl Station {
     fn poll_link(&mut self) {
         let Some(r) = &mut self.running else { return };
         r.polled_at = Instant::now();
-        let Some(Joined {
-            stage: Stage::Connected(link),
-            ..
-        }) = &mut self.state.joined
-        else {
-            return;
-        };
+        let Some(Joined { stage: Stage::Connected(link), .. }) = &mut self.state.joined else { return };
         // A plain STATUS has Android's supplicant tell every listener again
         // that the network is connected; this one leaves that out.
-        let (signal, status) = match (
-            r.control.ask("SIGNAL_POLL"),
-            r.control.ask("STATUS-NO_EVENTS"),
-        ) {
+        let (signal, status) = match (r.control.ask("SIGNAL_POLL"), r.control.ask("STATUS-NO_EVENTS")) {
             (Ok(signal), Ok(status)) => (signal, status),
             (Err(e), _) | (_, Err(e)) => return self.lost(e),
         };
@@ -805,9 +616,7 @@ impl Station {
             link.frequency = f;
         }
         link.speed = fields.get("LINKSPEED").and_then(|v| v.parse().ok());
-        link.generation = supplicant::fields(&status)
-            .get("wifi_generation")
-            .and_then(|v| v.parse().ok());
+        link.generation = supplicant::fields(&status).get("wifi_generation").and_then(|v| v.parse().ok());
     }
 }
 
@@ -824,22 +633,24 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
         for w in &cfg.writes {
-            fs::write(&w.path, &w.value)
-                .with_context(|| format!("write {} to {}", w.value, w.path))?;
+            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
         let until = Instant::now() + INTERFACE_WAIT;
         while !net.exists() {
-            ensure!(
-                Instant::now() < until,
-                "the driver made no {} in {} seconds",
-                cfg.interface,
-                INTERFACE_WAIT.as_secs()
-            );
+            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
             thread::sleep(Duration::from_millis(100));
         }
     }
     iface::set_up(&cfg.interface, true)
 }
+
+/// One bring-up at a time: the early one the preheat makes and the one the
+/// pages ask for can both find the interface missing, and each would load
+/// the driver and start a calibration of its own.
+static BRING_UP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether the WLAN is being brought up before the pages ask for it.
+static PREHEATING: AtomicBool = AtomicBool::new(false);
 
 /// Bring the driver up and power the chip before the WLAN is asked for:
 /// the chip's cold boot calibration then happens while the pages are used,
@@ -862,39 +673,33 @@ pub fn preheating() -> bool {
     PREHEATING.load(Ordering::Relaxed)
 }
 
-/// Put a file the driver asks for where the firmware loader looks.
+/// Put a file the driver asks for where the firmware loader looks. One the
+/// phone may be without is passed over where the phone has none, and the
+/// loader then tells the driver so, as it does in the phone's own system.
 fn place(file: &Firmware) -> Result<()> {
     let to = Path::new(FIRMWARE).join(&file.name);
     let dir = to.parent().expect("a firmware file is in a folder");
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
+    let held = |path: &Path| match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if file.optional && e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    };
     let bytes = match &file.partition {
-        None => fs::read(&file.path).with_context(|| format!("read {}", file.path))?,
+        None => held(Path::new(&file.path)).with_context(|| format!("read {}", file.path))?,
         Some(partition) => {
-            let device = Path::new(skyward_block::BY_NAME).join(partition);
-            // A partition the phone's own table already mounts, writable,
-            // cannot be mounted read-only besides: read the file where it
-            // is mounted instead.
-            let mounted = skyward_block::devnum(&device)
-                .ok()
-                .and_then(|device| skyward_block::mount::points_of(device).ok())
-                .and_then(|points| points.into_iter().find(|at| at.join(&file.path).exists()));
-            let read = match mounted {
-                Some(at) => fs::read(at.join(&file.path))
-                    .with_context(|| format!("read {} on {partition}", file.path)),
-                None => {
-                    let at = Path::new(PARTITIONS).join(partition);
-                    fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-                    skyward_block::mount::mount_ro(&device, &at)?;
-                    let read = fs::read(at.join(&file.path))
-                        .with_context(|| format!("read {} on {partition}", file.path));
-                    skyward_block::mount::umount(&at)?;
-                    read
-                }
-            };
+            let at = Path::new(PARTITIONS).join(partition);
+            fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
+            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
+            let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
+            skyward_block::mount::umount(&at)?;
             read?
         }
     };
-    fs::write(&to, bytes).with_context(|| format!("write {}", to.display()))
+    match bytes {
+        Some(bytes) => fs::write(&to, bytes).with_context(|| format!("write {}", to.display())),
+        None => skyward_sys::kmsg(&format!("the phone has no {}, and the driver starts without it", file.path)),
+    }
 }
 
 /// Start the supplicant on the interface, and wait for its control socket.
@@ -902,23 +707,13 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     let home = Path::new(HOME);
     let sockets = home.join("sockets");
     fs::create_dir_all(&sockets).with_context(|| format!("make {}", sockets.display()))?;
-    fs::set_permissions(home, fs::Permissions::from_mode(0o755))
-        .with_context(|| format!("open {} to the supplicant", home.display()))?;
-    std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI))
-        .with_context(|| format!("give {} to the supplicant", sockets.display()))?;
-    fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770))
-        .with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
+    fs::set_permissions(home, fs::Permissions::from_mode(0o755)).with_context(|| format!("open {} to the supplicant", home.display()))?;
+    std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
+    fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    fs::write(
-        &settings,
-        format!(
-            "ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n",
-            sockets.display()
-        ),
-    )
-    .with_context(|| format!("write {}", settings.display()))?;
-    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644))
-        .with_context(|| format!("open {} to the supplicant", settings.display()))?;
+    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()))
+        .with_context(|| format!("write {}", settings.display()))?;
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
     // One an earlier run left would answer nothing.
     if socket.exists() {
@@ -945,10 +740,7 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
         }
         if Instant::now() >= until {
             end(&mut child, None);
-            bail!(
-                "wpa_supplicant opened no control socket in {} seconds",
-                SOCKET_WAIT.as_secs()
-            );
+            bail!("wpa_supplicant opened no control socket in {} seconds", SOCKET_WAIT.as_secs());
         }
         thread::sleep(Duration::from_millis(100));
     }
